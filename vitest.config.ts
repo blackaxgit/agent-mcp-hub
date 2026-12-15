@@ -2,6 +2,10 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    // Several exec/e2e tests spawn real `node` children whose windows include
+    // start-up time (SPAWN_BUDGET_MS in tests/exec.test.ts), which exceeds the 5 s
+    // default on a loaded CI runner.
+    testTimeout: 15_000,
     // Vitest's defaults, plus `.claude/` — an agent task running in its own
     // worktree leaves a full nested checkout at `.claude/worktrees/<name>/`, and
     // discovering it runs a SECOND copy of this suite (test count silently
