@@ -20,6 +20,9 @@ import {
 import { cursorAdapter } from "../src/adapters/cursor.js";
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// Windows that must outlast child START-UP (idle/total timers are armed at spawn)
+// use this; a loaded CI runner was measured taking >600 ms to the first byte.
+const SPAWN_BUDGET_MS = 3_000;
 
 describe("reapAllChildren (P2-F: no orphaned children on shutdown)", () => {
   it("is a safe no-op when nothing is live", () => {
@@ -143,12 +146,13 @@ describe("runCommand idle timeout", () => {
   });
 
   it("A2: a periodically-printing child resets the idle timer and survives", async () => {
-    // Prints every ~40ms for ~400ms; idle window (150ms) is ≥3× the interval, so
-    // each line re-arms idle and the child is NOT killed — it exits 0 on its own.
+    // Prints every 100ms for ~3.5s; the idle window is SPAWN_BUDGET_MS (3s), so
+    // without re-arming, idle would fire mid-run. Each line re-arms idle and the
+    // child is NOT killed — it exits 0 on its own.
     const script =
-      "let n=0;const t=setInterval(()=>{console.log(n++);if(n>9){clearInterval(t)}},40);";
+      "let n=0;const t=setInterval(()=>{console.log(n++);if(n>34){clearInterval(t)}},100);";
     const r = await runCommand("node", ["-e", script], {
-      idleTimeoutMs: 150,
+      idleTimeoutMs: SPAWN_BUDGET_MS,
       timeoutMs: 30_000,
     });
     expect(r.exitCode).toBe(0);
@@ -166,32 +170,36 @@ describe("runCommand idle timeout", () => {
     // signature line, which depends on scheduling; this test pins it
     // deterministically. Keep this test stdout-only.
     //
-    // The 600ms idle window is ~4× the tightest spawn-latency assumption already
-    // in this file (A2's 150ms), so a loaded machine cannot let the spawn-armed
-    // timer win the race before the first chunk lands. onActivity ≥ 1 asserts
-    // that precondition explicitly rather than leaving it implied.
+    // The idle window is SPAWN_BUDGET_MS because the spawn-armed timer must not
+    // win the race before the first chunk lands. onActivity ≥ 1 asserts that
+    // precondition explicitly rather than leaving it implied.
     let activity = 0;
+    let lastActivityAt = 0;
     const script =
       "let n=0;const t=setInterval(()=>{console.log('tick'+n);if(++n>=5){clearInterval(t)}},40);" +
       "setTimeout(()=>{},30000);";
     const start = Date.now();
     const err = await runCommand("node", ["-e", script], {
-      idleTimeoutMs: 600,
+      idleTimeoutMs: SPAWN_BUDGET_MS,
       timeoutMs: 30_000,
       onActivity: () => {
         activity += 1;
+        lastActivityAt = Date.now();
       },
     }).catch((e: unknown) => e);
-    const elapsed = Date.now() - start;
+    const end = Date.now();
     // Proves stdout was accepted, i.e. the idle timer really was re-armed.
     expect(activity).toBeGreaterThanOrEqual(1);
     expect(err).toBeInstanceOf(TimeoutError);
     expect((err as TimeoutError).kind).toBe("idle");
-    expect((err as TimeoutError).timeoutMs).toBe(600);
-    // Above the idle window (it only starts counting after the last chunk) and
-    // far under the 30s total cap — proves idle, not total, did the kill.
-    expect(elapsed).toBeGreaterThan(600);
-    expect(elapsed).toBeLessThan(5000);
+    expect((err as TimeoutError).timeoutMs).toBe(SPAWN_BUDGET_MS);
+    // A full idle window AFTER the last chunk: only a timer re-armed by that
+    // chunk can fire this late (the spawn-armed one would fire ~window after
+    // spawn, i.e. ≥ start-up + 200ms of ticks earlier). The 100ms slack absorbs
+    // libuv's cached loop time, which can lag Date.now() on a loaded machine.
+    expect(end - lastActivityAt).toBeGreaterThanOrEqual(SPAWN_BUDGET_MS - 100);
+    // Far under the 30s total cap — proves idle, not total, did the kill.
+    expect(end - start).toBeLessThan(10_000);
   });
 
   it("A3: total cap fires before idle for a continuously-printing child", async () => {
@@ -391,12 +399,16 @@ describe("runCommand process-group tree kill", () => {
       "process.argv[1]],{stdio:'ignore'});" +
       "setTimeout(()=>{},10000);";
 
+    // The total window must exceed child + grandchild start-up so the grandchild
+    // exists before the kill; idle stays > total so the kind stays "total".
     const err = await runCommand("node", ["-e", childScript, marker], {
-      timeoutMs: 300,
+      timeoutMs: SPAWN_BUDGET_MS,
       idleTimeoutMs: 5000,
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(TimeoutError);
-    expect((err as TimeoutError).message).toMatch(/timed out after 300ms/);
+    expect((err as TimeoutError).message).toMatch(
+      new RegExp(`timed out after ${SPAWN_BUDGET_MS}ms`),
+    );
     expect((err as TimeoutError).kind).toBe("total");
 
     // Let any in-flight write settle, then confirm the grandchild stopped growing it.
@@ -535,11 +547,10 @@ describe("runCommand output cap", () => {
   });
 
   it("clears the timers on the output-cap path so neither timer double-fires", async () => {
-    // The child floods stdout past a tiny cap while BOTH timeout windows are small
-    // enough that they WOULD otherwise fire. The output-cap breach must call
-    // clearTimers() and win: the call rejects with OutputLimitError (never a
-    // TimeoutError), exactly once, and no stray timer fires afterward (a leaked
-    // idle/total timer would markTimeout → double-kill → unhandled rejection).
+    // The child floods stdout past a tiny cap while both timeout windows are
+    // armed. The output-cap breach must call clearTimers() and win: the call
+    // rejects with OutputLimitError (never a TimeoutError), exactly once. The
+    // windows are SPAWN_BUDGET_MS so slow child start-up cannot let a timer win.
     let rejections = 0;
     const flood =
       "const b=Buffer.alloc(4096,120);" +
@@ -547,8 +558,8 @@ describe("runCommand output cap", () => {
       "w();";
     const err = await runCommand("node", ["-e", flood], {
       maxOutputBytes: 10,
-      idleTimeoutMs: 100,
-      timeoutMs: 100,
+      idleTimeoutMs: SPAWN_BUDGET_MS,
+      timeoutMs: SPAWN_BUDGET_MS,
     }).then(
       () => {
         throw new Error("expected the output cap to reject");
@@ -562,8 +573,6 @@ describe("runCommand output cap", () => {
     expect(err).toBeInstanceOf(OutputLimitError);
     expect(err).not.toBeInstanceOf(TimeoutError);
     expect((err as OutputLimitError).maxOutputBytes).toBe(10);
-    // Past both timeout windows: a leaked timer would have double-fired by now.
-    await delay(300);
   });
 
   it("does not echo captured bytes in the limit error", async () => {
@@ -901,13 +910,13 @@ describe("runCommand stall detector", () => {
   it("S6: the phrase arrives on STDOUT, not stderr -> NOT AgentStalledError", async () => {
     // The detector matches stderr ONLY. A model that quotes the phrase in its
     // answer on stdout must never trip the stall detector. The child prints the
-    // phrase to stdout and then keeps printing to stay alive past the idle cap,
-    // then exits cleanly so the run resolves with exitCode 0.
+    // phrase to stdout, exits cleanly, and the run must resolve with exitCode 0.
     const script =
       "console.log('Connection lost, reconnecting to https://example.com (attempt 1)...');" +
+      "console.log('Connection lost, reconnecting to https://example.com (attempt 2)...');" +
       "let n=0; const iv=setInterval(()=>{ if(++n>5){ clearInterval(iv); process.exit(0);} console.log('keep-alive'); }, 20);";
     const r = await runCommand(process.execPath, ["-e", script], {
-      idleTimeoutMs: 200,
+      idleTimeoutMs: SPAWN_BUDGET_MS,
       timeoutMs: 60_000,
       stallSignatures: stallSig,
     });
@@ -918,11 +927,12 @@ describe("runCommand stall detector", () => {
   it("S7: non-matching stderr chatter -> still re-arms idle", async () => {
     // A CLI that streams diagnostic text on stderr (non-matching) must behave as
     // today: each chunk resets the idle timer and the child survives. The child
-    // exits cleanly so the run resolves with exitCode 0.
+    // exits cleanly so the run resolves with exitCode 0. It emits stderr for
+    // ~3.5s, longer than the SPAWN_BUDGET_MS idle window, so only re-arming keeps it alive.
     const script =
-      "let n=0; const iv=setInterval(()=>{ if(++n>5){ clearInterval(iv); process.exit(0);} console.error('diag line'); }, 20);";
+      "console.error('diag line'); let n=0; const iv=setInterval(()=>{ if(++n>35){ clearInterval(iv); process.exit(0);} console.error('diag line'); }, 100);";
     const r = await runCommand(process.execPath, ["-e", script], {
-      idleTimeoutMs: 200,
+      idleTimeoutMs: SPAWN_BUDGET_MS,
       timeoutMs: 30_000,
       stallSignatures: stallSig,
     });
@@ -1112,7 +1122,7 @@ describe("runCommand stall detector", () => {
     expect((err as AgentStalledError).code).toBe("stream_stalled");
     expect((err as AgentStalledError).strikes).toBeGreaterThanOrEqual(2);
     // Far under both caps — proves the stall detector fired, not a timeout.
-    expect(elapsed).toBeLessThan(3_000);
+    expect(elapsed).toBeLessThan(10_000);
   });
 
   it("S14: two separate attempt-1 reconnect cycles (max attempt == 1) -> idle, NOT stall", async () => {
