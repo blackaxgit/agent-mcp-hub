@@ -16,7 +16,7 @@
 - **Purpose:** One MCP server that bridges multiple CLI coding agents — **Codex**, **Cursor**, **OpenCode**, **Claude**, and **Antigravity** (`agy`) — into any MCP client.
 - **Owner:** TODO: team / maintainer
 - **Type:** app — a published npm package (`agent-mcp-hub`, public on npm)
-- **Stack:** Node ESM (`"type": "module"`), TypeScript, `engines.node >= 22`, npm (`package-lock.json`)
+- **Stack:** Node ESM (`"type": "module"`), TypeScript, `engines.node >= 22`, npm (`package-lock.json`). The dev/test toolchain (vitest 5, vite 8) needs Node `^22.12 || ^24 || >=26`; `engines` is the runtime contract for consumers and stays `>=22`.
 - **Runtime deps:** `@modelcontextprotocol/sdk`, `zod`. Everything else is dev-only.
 - **Transport:** **stdio only.** The HTTP transport and Docker packaging were removed in v0.5.0 — a container cannot see the caller's repo path or reuse their CLI logins, which broke the product contract.
 - **Distribution:** npm + the MCP Registry (`server.json`). Released automatically — see [`PUBLISHING.md`](./PUBLISHING.md).
