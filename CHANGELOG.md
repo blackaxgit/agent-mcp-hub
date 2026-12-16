@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.3](https://github.com/blackaxgit/agent-mcp-hub/compare/agent-mcp-hub-v0.6.2...agent-mcp-hub-v0.6.3) (2026-12-16)
+
+
+### Miscellaneous Chores
+
+* release 0.6.3 ([#116](https://github.com/blackaxgit/agent-mcp-hub/issues/116)) ([c2494ee](https://github.com/blackaxgit/agent-mcp-hub/commit/c2494ee17daa9187082b5e9e396bcdd098bccfae))
+
 ## [0.6.2](https://github.com/blackaxgit/agent-mcp-hub/compare/agent-mcp-hub-v0.6.1...agent-mcp-hub-v0.6.2) (2026-09-30)
 
 
